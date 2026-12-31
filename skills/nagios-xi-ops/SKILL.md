@@ -40,7 +40,9 @@ Before any write (`POST`, `PUT`, `DELETE`) or `POST system/applyconfig`:
      - Any `config/service` `host_name` list.
 3. **Backup:**
    - Save the exact pre-change JSON of affected hosts/services into `backups/`
-     before modifying or deleting anything.
+     before modifying or deleting anything. `nagios_xi.py backup` saves all
+     hosts, services, hostgroups and current host status, and writes nothing if
+     any of those calls fails.
 4. **User Approval:**
    - Present the exact list of affected hosts/services (and any reparenting)
      and wait for confirmation before executing destructive or production writes
@@ -48,7 +50,9 @@ Before any write (`POST`, `PUT`, `DELETE`) or `POST system/applyconfig`:
 5. **Batched Write + Single `applyconfig`:**
    - Pass `applyconfig="0"` on every `POST`/`PUT`/`DELETE` call in a batch.
    - Run **one** `POST system/applyconfig` at the end and poll
-     `GET system/command/<command_id>` until `result_code` is `"0"`.
+     `GET system/command/<command_id>` until `status_code` is `"2"` (completed)
+     and `result_code` is `"0"`. `apply_config()` does this and raises
+     `NagiosXIError` on failure or timeout (needs Nagios XI 5.5.0+).
 6. **Post-Write Verification:**
    - Immediately verify writes with `GET config/host` or `GET config/service`.
    - Note: `objects/hoststatus` / `objects/servicestatus` may take 15–30 seconds
@@ -102,10 +106,10 @@ Nagios XI REST API does not offer an atomic rename endpoint. Perform renames saf
 ### B. Device Verification Before Onboarding (`scripts/probes.py`)
 Do not onboard an IP solely because it responds to ping when the device role is uncertain:
 - **UPS / Smart PDU / Appliance:** Run `http_fingerprint(ip)` to check `HTTP 80/443`, `Server`, `WWW-Authenticate`, and `<title>` (e.g., distinguishing a UPS web UI or Smart PDU login from an unrelated embedded controller or NTP server).
-- **Server Out-of-Band (iDRAC / BMC):** Run `snmp_get(ip, "1.3.6.1.4.1.674.10892.5.1.3.12.0")` (or `sysDescr` `1.3.6.1.2.1.1.1.0`) to confirm SNMP reachability and hardware model before assigning SNMP service checks.
+- **Server Out-of-Band (iDRAC / BMC):** Run `snmp_get(ip, "1.3.6.1.4.1.674.10892.5.1.3.12.0")` (or `sysDescr` `1.3.6.1.2.1.1.1.0`) to confirm SNMP reachability and hardware model before assigning SNMP service checks. `None` means no reply; `SNMPError` means the agent replied but has no value for that OID.
 - **Windows Server (NSClient++ `12489`):** Use `check_nt_query()` to probe live disks (`C`–`I`), memory, and Windows service states before creating alarms—never add blind alarms for non-existent drives or services.
 
 ### C. Fleet Template Compliance Audit
 1. Group existing hosts by site prefix and classify device roles (firewall, core switch, server, BMC/iDRAC, UPS, access switches, edge devices).
-2. Account for naming variants (e.g., `FORTIGATE_FIREWALL` vs `FIREWALL`, `HUAWEI_TSW` vs `SWITCH`) and legacy/converted sites before flagging gaps.
+2. Account for naming variants (e.g., `EDGE_FIREWALL` vs `FIREWALL`, `ACCESS_SWITCH` vs `SWITCH`) and legacy/converted sites before flagging gaps.
 3. Ping-scan only truly missing candidate IPs, cross-check against existing Nagios IPs to avoid duplicates, and report `UP` candidates separately from `DOWN` ones.

@@ -45,6 +45,10 @@ def load_dotenv(env_path: Path) -> None:
             os.environ[key] = value
 
 
+class NagiosXIError(RuntimeError):
+    """A Nagios XI API call failed or its outcome could not be confirmed."""
+
+
 class NagiosXIClient:
     """Minimal Nagios XI REST API v1 client using only the Python stdlib."""
 
@@ -73,12 +77,21 @@ class NagiosXIClient:
 
         try:
             with urllib.request.urlopen(req, timeout=self.timeout, context=self.ssl_context) as resp:
-                return json.loads(resp.read().decode("utf-8"))
+                raw = resp.read()
         except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", errors="replace")
-            raise RuntimeError(f"HTTP {exc.code} ({method} {endpoint}): {body}") from exc
+            raise NagiosXIError(f"HTTP {exc.code} ({method} {endpoint}): {body}") from exc
         except urllib.error.URLError as exc:
-            raise RuntimeError(f"Connection error ({method} {endpoint}): {exc.reason}") from exc
+            raise NagiosXIError(f"Connection error ({method} {endpoint}): {exc.reason}") from exc
+
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except ValueError as exc:
+            raise NagiosXIError(f"Response is not JSON ({method} {endpoint})") from exc
+        # The API can report a failure in the body of an HTTP 200 response.
+        if isinstance(data, dict) and data.get("error"):
+            raise NagiosXIError(f"API error ({method} {endpoint}): {json.dumps(data, ensure_ascii=False)}")
+        return data
 
     def get(self, endpoint: str, params: dict[str, str] | None = None) -> Any:
         """Perform a read-only GET request."""
@@ -102,20 +115,28 @@ class NagiosXIClient:
         return self._request("DELETE", endpoint, params=params)
 
     def apply_config(self, poll_interval: float = 2.0, max_polls: int = 30) -> dict[str, Any]:
-        """Trigger system/applyconfig and poll command status until result_code is populated."""
+        """Trigger system/applyconfig and wait until it has completed successfully.
+
+        Raises NagiosXIError if the command fails or cannot be confirmed in time.
+        Polling needs Nagios XI 5.5.0 or later (system/command endpoint).
+        """
         resp = self.post("system/applyconfig")
         cmd_id = resp.get("command_id") if isinstance(resp, dict) else None
         if not cmd_id:
-            return {"apply": resp, "command": None}
-        last_item: Any = None
+            raise NagiosXIError(f"applyconfig returned no command_id, so its result is unknown: {resp}")
         for _ in range(max_polls):
             time.sleep(poll_interval)
             st = self.get(f"system/command/{cmd_id}")
             item = st[0] if isinstance(st, list) and st else st
-            last_item = item
-            if isinstance(item, dict) and item.get("result_code") not in (None, ""):
-                return {"apply": resp, "command": item}
-        return {"apply": resp, "command": last_item}
+            # status_code 2 means completed; result_code is only meaningful after that.
+            if not isinstance(item, dict) or str(item.get("status_code")) != "2":
+                continue
+            if str(item.get("result_code")) != "0":
+                raise NagiosXIError(
+                    f"applyconfig failed (command {cmd_id}, result_code={item.get('result_code')}): {item.get('result', '')}"
+                )
+            return {"apply": resp, "command": item}
+        raise NagiosXIError(f"applyconfig not confirmed after {max_polls} polls (command {cmd_id}); check it in Nagios XI")
 
 
 def build_client(profile: str | None = None, env_path: Path | None = None) -> NagiosXIClient:
@@ -190,13 +211,16 @@ def cmd_hosts(client: NagiosXIClient, state_filter: str | None, as_json: bool) -
 
 
 def cmd_backup(client: NagiosXIClient, out_dir: Path, profile: str | None) -> int:
-    out_dir.mkdir(parents=True, exist_ok=True)
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     prefix = f"{profile.strip().lower()}_" if profile else ""
+    # Fetch everything before writing, so a failed call never leaves a partial backup.
     files = {
         out_dir / f"{prefix}hoststatus_{ts}.json": client.get("objects/hoststatus", {"records": "5000"}),
         out_dir / f"{prefix}config_hosts_{ts}.json": client.get("config/host"),
+        out_dir / f"{prefix}config_services_{ts}.json": client.get("config/service"),
+        out_dir / f"{prefix}config_hostgroups_{ts}.json": client.get("config/hostgroup"),
     }
+    out_dir.mkdir(parents=True, exist_ok=True)
     for path, payload in files.items():
         path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
         print(f"Saved: {path}")
@@ -214,18 +238,21 @@ def main(argv: list[str] | None = None) -> int:
     p_hosts.add_argument("--state", choices=["up", "down", "unreachable", "problem"])
     p_hosts.add_argument("--json", action="store_true")
 
-    p_bak = sub.add_parser("backup", help="Save JSON snapshot of hosts and hoststatus")
+    p_bak = sub.add_parser("backup", help="Save JSON snapshot of hosts, services, hostgroups and hoststatus")
     p_bak.add_argument("--out-dir", default="backups")
 
     args = parser.parse_args(argv)
     client = build_client(profile=args.profile)
 
-    if args.command == "status":
-        return cmd_status(client)
-    if args.command == "hosts":
-        return cmd_hosts(client, args.state, args.json)
-    if args.command == "backup":
-        return cmd_backup(client, Path(args.out_dir), args.profile)
+    try:
+        if args.command == "status":
+            return cmd_status(client)
+        if args.command == "hosts":
+            return cmd_hosts(client, args.state, args.json)
+        if args.command == "backup":
+            return cmd_backup(client, Path(args.out_dir), args.profile)
+    except NagiosXIError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
     return 1
 
 

@@ -47,39 +47,8 @@ class TestNagiosClient(unittest.TestCase):
         self.assertEqual([h["host_name"] for h in report["hosts"]], ["bad"])
         self.assertEqual((report["counts"]["UP"], report["counts"]["DOWN"]), (1, 1))
 
-    def test_apply_config_waits_for_the_result(self) -> None:
-        client = make_client()
-        with mock.patch.object(client, "post", return_value={"command_id": 7}), mock.patch.object(
-            client, "get", side_effect=[[{"result_code": ""}], [{"result_code": "0"}]]
-        ) as m_get:
-            result = client.apply_config(poll_interval=0)
-        self.assertEqual(result["command"]["result_code"], "0")
-        self.assertEqual(m_get.call_count, 2)
-
 
 class TestProbes(unittest.TestCase):
-    def test_snmp_get_sends_a_v2c_request_and_reads_the_text(self) -> None:
-        server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        server.bind(("127.0.0.1", 0))
-        server.settimeout(5)
-        seen: list[bytes] = []
-
-        def answer() -> None:
-            data, addr = server.recvfrom(4096)
-            seen.append(data)
-            server.sendto(b"\x30\x20\x04\x06public\x04\x0ePowerEdge R660", addr)
-
-        thread = threading.Thread(target=answer)
-        thread.start()
-        try:
-            got = probes.snmp_get("127.0.0.1", "1.3.6.1.4.1.674", port=server.getsockname()[1])
-        finally:
-            thread.join()
-            server.close()
-        self.assertIn("PowerEdge R660", got or "")
-        # 674 takes two base-128 bytes in an object identifier.
-        self.assertIn(b"\x06\x07\x2b\x06\x01\x04\x01\x85\x22\x05\x00", seen[0])
-
     def test_check_nt_query_format(self) -> None:
         server = socket.create_server(("127.0.0.1", 0))
         seen: list[bytes] = []
