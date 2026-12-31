@@ -1,0 +1,16 @@
+.env
+.env.*
+!.env.example
+backups/
+reports/
+tsr_logs/
+*.zip
+*.xlsx
+*.csv
+*.pem
+*.crt
+*.key
+__pycache__/
+*.pyc
+.venv/
+.DS_Store
