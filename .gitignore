@@ -14,3 +14,8 @@ __pycache__/
 *.pyc
 .venv/
 .DS_Store
+*.ovpn
+*.log
+hosts.txt
+inventory.csv
+*.sarif
