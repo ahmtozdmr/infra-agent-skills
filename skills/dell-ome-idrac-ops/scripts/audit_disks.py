@@ -19,7 +19,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
-from ome_client import load_dotenv
+from ome_client import idrac_ssl_context, load_dotenv
 
 
 def _rf_get(ip: str, path: str, auth_header: str, ctx: ssl.SSLContext, timeout: int = 15) -> dict[str, Any]:
@@ -36,7 +36,7 @@ def audit_host(
 ) -> list[dict[str, Any]]:
     """Audit all controllers and drives on a single iDRAC without aborting on partial errors."""
     auth = "Basic " + base64.b64encode(f"{username}:{password}".encode("utf-8")).decode("ascii")
-    ctx = ssl._create_unverified_context()
+    ctx = idrac_ssl_context()
     rows: list[dict[str, Any]] = []
 
     storage = fetcher(ip, "/redfish/v1/Systems/System.Embedded.1/Storage", auth, ctx, 15)

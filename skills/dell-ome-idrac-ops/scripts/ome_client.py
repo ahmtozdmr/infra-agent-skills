@@ -39,6 +39,21 @@ def make_ssl_context(verify_raw: str | None) -> ssl.SSLContext:
     return ssl.create_default_context(cafile=verify_raw.strip())
 
 
+def idrac_ssl_context() -> ssl.SSLContext:
+    """TLS context for iDRAC calls, from IDRAC_VERIFY_SSL (true, false or a CA file path).
+
+    Off unless set, because iDRACs ship with self-signed certificates.
+    """
+    return make_ssl_context(os.environ.get("IDRAC_VERIFY_SSL", "").strip() or "false")
+
+
+def on_host(base_url: str, location: str) -> str:
+    """Resolve a server-supplied link on base_url's host, so credentials never go elsewhere."""
+    parts = urllib.parse.urlsplit(location)
+    path = parts.path if parts.path.startswith("/") else f"/{parts.path}"
+    return f"{base_url}{path}" + (f"?{parts.query}" if parts.query else "")
+
+
 class OMEClient:
     """Minimal REST API client for Dell OpenManage Enterprise using Python stdlib."""
 
@@ -59,7 +74,7 @@ class OMEClient:
         self.logout()
 
     def _req(self, method: str, path: str, params: dict[str, Any] | None = None, payload: dict[str, Any] | None = None) -> tuple[int, dict[str, str], bytes]:
-        url = path if path.startswith("http") else f"{self.base_url}{path}"
+        url = on_host(self.base_url, path)
         if params:
             url += ("&" if "?" in url else "?") + urllib.parse.urlencode(params)
         data = json.dumps(payload).encode("utf-8") if payload is not None else None

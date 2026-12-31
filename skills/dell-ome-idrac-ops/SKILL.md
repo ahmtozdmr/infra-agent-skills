@@ -19,6 +19,9 @@ Enterprise (OME 4.x)** and **iDRAC9 Redfish** using the stdlib-only scripts in
 - Never embed, print, or commit `OME_PASSWORD`, `IDRAC_PASSWORD`, `X-Auth-Token`,
   Service Tags, private IP inventories, or TSR `.zip` archives.
 - Always load credentials from `.env` or environment variables.
+- iDRAC certificates are not checked by default, because iDRACs ship self-signed
+  ones. Where they are signed by a CA, set `IDRAC_VERIFY_SSL=true` or to the CA
+  file path, so `IDRAC_PASSWORD` is only sent to a verified iDRAC.
 - Always close OME sessions (`DELETE /api/SessionService/Sessions('<id>')`) via
   the `OMEClient` context manager to avoid exhausting OME's concurrent API
   session limit.
@@ -47,6 +50,8 @@ When collecting a Tech Support Report (SupportAssist Collection) via Redfish:
   3. `HTTP 200` JSON with `TaskState == "Completed"` and the download URI inside
      either the HTTP `Location` header or `Payload.HttpHeaders`.
   `scripts/collect_tsr.py` handles all three automatically.
+- Each archive is saved as `<label>_<ip>_TSR_<date>_<time>.zip`, so an earlier
+  collection is never overwritten.
 - Poll patiently (`10–15s` interval, up to `15 min` timeout); never launch
   concurrent TSR jobs on the same iDRAC.
 

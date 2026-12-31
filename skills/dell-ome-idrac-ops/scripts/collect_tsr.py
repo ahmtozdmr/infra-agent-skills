@@ -8,14 +8,14 @@ import base64
 import json
 import os
 import re
-import ssl
 import sys
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime
 from pathlib import Path
 
-from ome_client import load_dotenv
+from ome_client import idrac_ssl_context, load_dotenv, on_host
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -40,7 +40,7 @@ def collect_tsr(
     base = f"https://{ip}"
     selectors = selectors or ["HWData", "TTYLogs"]
     auth_val = "Basic " + base64.b64encode(f"{username}:{password}".encode("utf-8")).decode("ascii")
-    ctx = ssl._create_unverified_context()
+    ctx = idrac_ssl_context()
     opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx), _NoRedirect())
 
     def send(method: str, url: str, payload: dict | None = None, timeout: int = 30) -> tuple[int, dict[str, str], bytes]:
@@ -63,7 +63,7 @@ def collect_tsr(
     task_loc = headers.get("location")
     if not task_loc:
         raise RuntimeError("Missing Location header for TSR task.")
-    task_url = task_loc if task_loc.startswith("http") else f"{base}{task_loc}"
+    task_url = on_host(base, task_loc)
 
     deadline = time.time() + timeout_sec
     download_url: str | None = None
@@ -73,8 +73,7 @@ def collect_tsr(
         if code == 200 and ("zip" in ctype or "octet-stream" in ctype):
             return _write_zip(body, out_dir, ip, label)
         if code in (200, 301, 302, 303, 307, 308) and headers.get("location"):
-            loc = headers["location"]
-            download_url = loc if loc.startswith("http") else f"{base}{loc}"
+            download_url = on_host(base, headers["location"])
             break
         if code in (200, 202):
             try:
@@ -87,8 +86,7 @@ def collect_tsr(
             if state == "completed":
                 for hdr in (doc.get("Payload") or {}).get("HttpHeaders") or []:
                     if isinstance(hdr, str) and hdr.lower().startswith("location:"):
-                        loc = hdr.split(":", 1)[1].strip()
-                        download_url = loc if loc.startswith("http") else f"{base}{loc}"
+                        download_url = on_host(base, hdr.split(":", 1)[1].strip())
                         break
                 if download_url:
                     break
@@ -105,9 +103,18 @@ def collect_tsr(
 
 def _write_zip(data: bytes, out_dir: Path, ip: str, label: str) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
-    parts = [p for p in [sanitize(label), sanitize(ip), "TSR"] if p]
-    out_path = out_dir / f"{'_'.join(parts)}.zip"
-    out_path.write_bytes(data)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    name = "_".join(p for p in [sanitize(label), sanitize(ip), "TSR", stamp] if p)
+    out_path = out_dir / f"{name}.zip"
+    attempt = 1
+    while True:
+        try:
+            with out_path.open("xb") as fh:  # never overwrite an earlier collection
+                fh.write(data)
+            break
+        except FileExistsError:
+            attempt += 1
+            out_path = out_dir / f"{name}_{attempt}.zip"
     print(f"Saved TSR: {out_path} ({len(data) / (1024 * 1024):.2f} MB)")
     return out_path
 
