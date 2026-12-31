@@ -30,7 +30,7 @@ def load_dotenv(env_path: Path | None = None) -> None:
             os.environ[key] = value
 
 
-def make_ssl_context(verify_raw: str | None) -> ssl.SSLContext | None:
+def make_ssl_context(verify_raw: str | None) -> ssl.SSLContext:
     val = (verify_raw or "true").strip().lower()
     if val in {"false", "0", "no", "off"}:
         return ssl._create_unverified_context()
@@ -59,7 +59,7 @@ class OMEClient:
         self.logout()
 
     def _req(self, method: str, path: str, params: dict[str, Any] | None = None, payload: dict[str, Any] | None = None) -> tuple[int, dict[str, str], bytes]:
-        url = f"{self.base_url}{path}"
+        url = path if path.startswith("http") else f"{self.base_url}{path}"
         if params:
             url += ("&" if "?" in url else "?") + urllib.parse.urlencode(params)
         data = json.dumps(payload).encode("utf-8") if payload is not None else None
@@ -103,11 +103,35 @@ class OMEClient:
         _, _, body = self._req("GET", path, params=params)
         return json.loads(body.decode("utf-8"))
 
+    def get_paginated(self, path: str, page_size: int = 100, fetch_all: bool = False) -> list[dict[str, Any]]:
+        """Fetch OData collection items, optionally following @odata.nextLink."""
+        results: list[dict[str, Any]] = []
+        next_path: str | None = path
+        params: dict[str, Any] | None = {"$top": page_size}
+        while next_path:
+            page = self.get(next_path, params=params)
+            results.extend(page.get("value", []))
+            if not fetch_all:
+                break
+            next_path = page.get("@odata.nextLink")
+            params = None
+        return results
+
+    def check_mcp_health(self) -> dict[str, Any]:
+        """Probe OME 4.8+ built-in MCP liveness endpoint (/mcphealth/live)."""
+        try:
+            code, _, body = self._req("GET", "/mcphealth/live")
+            return {"reachable": True, "status": code, "body": body.decode("utf-8", errors="replace").strip()}
+        except Exception as exc:
+            return {"reachable": False, "error": str(exc)}
+
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Dell OpenManage Enterprise CLI")
     parser.add_argument("command", choices=["test", "devices", "alerts"])
-    parser.add_argument("--top", type=int, default=20)
+    parser.add_argument("--top", type=int, default=20, help="Page size or max items (ignored when --all is used)")
+    parser.add_argument("--all", action="store_true", help="Follow @odata.nextLink across all pages")
+    parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
 
     load_dotenv()
@@ -121,15 +145,26 @@ def main(argv: list[str] | None = None) -> int:
     with OMEClient(url, user, password, ssl_context=ctx) as client:
         if args.command == "test":
             info = client.get("/api/ApplicationService/Info")
-            print(json.dumps({"version": info.get("Version"), "build": info.get("BuildNumber")}, indent=2))
+            out = {
+                "version": info.get("Version"),
+                "build": info.get("BuildNumber"),
+                "mcp_health": client.check_mcp_health(),
+            }
+            print(json.dumps(out, indent=2))
         elif args.command == "devices":
-            items = client.get("/api/DeviceService/Devices", params={"$top": args.top}).get("value", [])
+            items = client.get_paginated("/api/DeviceService/Devices", page_size=args.top, fetch_all=args.all)
+            if args.json:
+                print(json.dumps(items, indent=2))
+                return 0
             for d in items:
                 mgmt = d.get("DeviceManagement") or []
                 ip = mgmt[0].get("NetworkAddress", "-") if mgmt else "-"
                 print(f"[{d.get('Id')}] {d.get('DeviceName', '-')} | {d.get('Model', '-')} | {ip} | status={d.get('Status')}")
         elif args.command == "alerts":
-            items = client.get("/api/AlertService/Alerts", params={"$top": args.top}).get("value", [])
+            items = client.get_paginated("/api/AlertService/Alerts", page_size=args.top, fetch_all=args.all)
+            if args.json:
+                print(json.dumps(items, indent=2))
+                return 0
             for a in items:
                 print(f"[{a.get('SeverityName', a.get('SeverityType', '-'))}] {a.get('AlertDeviceName', '-')} | {a.get('Message', '-')}")
     return 0

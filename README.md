@@ -4,18 +4,26 @@ An **Agent Skill** and zero-dependency Python toolkit for operating **Dell OpenM
 
 ## Features
 
-- **OME 4.x REST API Client (`ome_client.py`):** Stdlib-only `X-Auth-Token` session management (login/logout context manager), version/MCP health checks, device listing, and alert retrieval.
+- **OME 4.x REST API Client (`ome_client.py`):** Stdlib-only `X-Auth-Token` session management (login/logout context manager), version & MCP health checks (`test`), paginated device listing (`devices --all`), and paginated alert retrieval (`alerts --all`).
 - **iDRAC9 Redfish TSR Collector (`collect_tsr.py`):** Automates `DellLCService.SupportAssistCollection` (`ShareType: Local`) with handling for all three iDRAC9 download behaviors (direct `200` binary stream, `30x` `Location` redirect, and `Payload.HttpHeaders` `Location` header).
-- **Redfish Physical Disk Health Audit (`audit_disks.py`):** Parallel Redfish storage controller & physical drive health inspection (status, predicted failure, media type, capacity, serial/slot).
-- **Safe Operational Guardrails (`SKILL.md`):** Read-only verification first, credential hygiene, SSL handling, and non-disruptive diagnostic workflows.
+- **Resilient Redfish Physical Disk Audit (`audit_disks.py`):** Parallel Redfish storage controller & physical drive inspection with **per-controller and per-drive error isolation** so one failing controller/drive never drops remaining drives (or real disk faults) from the report.
+- **Zero Dependencies & Tested:** Pure Python standard library with unit tests (`python3 -m unittest discover -s tests`).
 
 ## Quickstart
 
 ```bash
 cp .env.example .env
 python3 skills/dell-ome-idrac-ops/scripts/ome_client.py test
+python3 skills/dell-ome-idrac-ops/scripts/ome_client.py devices --all
 python3 skills/dell-ome-idrac-ops/scripts/ome_client.py alerts --top 50
+python3 skills/dell-ome-idrac-ops/scripts/audit_disks.py 192.0.2.10 192.0.2.11
 python3 skills/dell-ome-idrac-ops/scripts/collect_tsr.py --ip 192.0.2.10 --out-dir tsr_logs
+```
+
+## Running Tests
+
+```bash
+python3 -m unittest discover -s tests -v
 ```
 
 ## Installing as an Agent Skill

@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Audit physical drives across one or more Dell iDRAC9 servers via Redfish (stdlib-only)."""
+"""Audit physical drives across Dell iDRAC9 servers via Redfish (stdlib-only).
+
+Isolates errors per-controller and per-drive so a single failing controller
+or unreadable drive never drops other drives (including faulty ones) from
+the final report.
+"""
 
 from __future__ import annotations
 
@@ -11,7 +16,8 @@ import os
 import ssl
 import sys
 import urllib.request
-from typing import Any
+from pathlib import Path
+from typing import Any, Callable
 
 from ome_client import load_dotenv
 
@@ -22,20 +28,54 @@ def _rf_get(ip: str, path: str, auth_header: str, ctx: ssl.SSLContext, timeout: 
         return json.loads(resp.read().decode("utf-8"))
 
 
-def audit_host(ip: str, username: str, password: str) -> list[dict[str, Any]]:
+def audit_host(
+    ip: str,
+    username: str,
+    password: str,
+    fetcher: Callable[[str, str, str, ssl.SSLContext, int], dict[str, Any]] = _rf_get,
+) -> list[dict[str, Any]]:
+    """Audit all controllers and drives on a single iDRAC without aborting on partial errors."""
     auth = "Basic " + base64.b64encode(f"{username}:{password}".encode("utf-8")).decode("ascii")
     ctx = ssl._create_unverified_context()
     rows: list[dict[str, Any]] = []
-    storage = _rf_get(ip, "/redfish/v1/Systems/System.Embedded.1/Storage", auth, ctx)
+
+    storage = fetcher(ip, "/redfish/v1/Systems/System.Embedded.1/Storage", auth, ctx, 15)
     for member in storage.get("Members", []):
-        ctrl = _rf_get(ip, member["@odata.id"], auth, ctx)
+        ctrl_path = member.get("@odata.id", "")
+        try:
+            ctrl = fetcher(ip, ctrl_path, auth, ctx, 15)
+        except Exception as exc:
+            rows.append({
+                "ip": ip,
+                "controller": ctrl_path.rsplit("/", 1)[-1] or ctrl_path,
+                "drive_id": "-",
+                "health": "ERROR",
+                "state": "Unreachable",
+                "error": f"Controller query failed: {exc}",
+            })
+            continue
+
+        ctrl_id = ctrl.get("Id", ctrl_path.rsplit("/", 1)[-1])
         for drv_ref in ctrl.get("Drives", []):
-            drv = _rf_get(ip, drv_ref["@odata.id"], auth, ctx)
+            drv_path = drv_ref.get("@odata.id", "")
+            try:
+                drv = fetcher(ip, drv_path, auth, ctx, 15)
+            except Exception as exc:
+                rows.append({
+                    "ip": ip,
+                    "controller": ctrl_id,
+                    "drive_id": drv_path.rsplit("/", 1)[-1] or drv_path,
+                    "health": "ERROR",
+                    "state": "Unreachable",
+                    "error": f"Drive query failed: {exc}",
+                })
+                continue
+
             cap_gb = round((drv.get("CapacityBytes") or 0) / (1024 ** 3), 1)
             status = drv.get("Status") or {}
             rows.append({
                 "ip": ip,
-                "controller": ctrl.get("Id", ""),
+                "controller": ctrl_id,
                 "drive_id": drv.get("Id", ""),
                 "model": drv.get("Model", ""),
                 "media_type": drv.get("MediaType", ""),
@@ -50,9 +90,20 @@ def audit_host(ip: str, username: str, password: str) -> list[dict[str, Any]]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Audit Dell iDRAC9 physical drives via Redfish")
-    parser.add_argument("ips", nargs="+", help="One or more iDRAC IP addresses")
+    parser.add_argument("ips", nargs="*", help="One or more iDRAC IP addresses")
+    parser.add_argument("--file", type=Path, help="Optional newline-separated file of iDRAC IPs")
+    parser.add_argument("--problems-only", action="store_true", help="Only print non-OK drives or errors")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
+
+    target_ips = list(args.ips)
+    if args.file and args.file.is_file():
+        for line in args.file.read_text(encoding="utf-8").splitlines():
+            s = line.strip()
+            if s and not s.startswith("#"):
+                target_ips.append(s)
+    if not target_ips:
+        raise SystemExit("Error: provide at least one IP or --file.")
 
     load_dotenv()
     user = os.environ.get("IDRAC_USER", "root").strip()
@@ -62,18 +113,22 @@ def main(argv: list[str] | None = None) -> int:
 
     all_rows: list[dict[str, Any]] = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
-        futs = {ex.submit(audit_host, ip, user, password): ip for ip in args.ips}
+        futs = {ex.submit(audit_host, ip, user, password): ip for ip in target_ips}
         for fut, ip in futs.items():
             try:
                 all_rows.extend(fut.result())
             except Exception as exc:
-                all_rows.append({"ip": ip, "health": "ERROR", "model": str(exc)})
+                all_rows.append({"ip": ip, "controller": "-", "drive_id": "-", "health": "ERROR", "error": str(exc)})
+
+    if args.problems_only:
+        all_rows = [r for r in all_rows if r.get("health") != "OK" or r.get("failure_predicted") is True]
 
     if args.json:
         print(json.dumps(all_rows, indent=2))
         return 0
     for r in all_rows:
-        print(f"{r.get('ip','-'):<16} {r.get('drive_id','-'):<24} {r.get('health','-'):<10} pred_fail={r.get('failure_predicted')} {r.get('capacity_gb','-')}GB {r.get('model','-')}")
+        detail = r.get("error") or f"pred_fail={r.get('failure_predicted')} {r.get('capacity_gb','-')}GB {r.get('model','-')}"
+        print(f"{r.get('ip','-'):<16} {r.get('controller','-'):<22} {r.get('drive_id','-'):<24} {r.get('health','-'):<10} {detail}")
     return 0
 
 
